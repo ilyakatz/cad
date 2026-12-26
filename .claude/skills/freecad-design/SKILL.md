@@ -15,10 +15,10 @@ Create reproducible CAD from a parameterized Python macro. Treat photographs as 
 - **Headless Python API DOES NOT WORK for**: `doc.newView()`, `doc.ActiveView`, `view.saveImage()`, `FreeCADGui`, all visualization (`OCC.Core.OpenGl`, `OCC.Core.Visualisation`). These are compiled out of the headless build.
 - **FreeCAD CLI binary has NO headless mode**: Running `FreeCAD <script.py>` crashes on exit regardless of content. Always use Python directly with the correct paths.
 
-On macOS (conda FreeCAD 2.app):
+Locate the installed bundle first: this machine has used both `FreeCAD.app` and `FreeCAD 2.app`. Do not assume the app name identifies its version. For the conda bundle, use its bundled Python with these paths (replace the bundle name as needed):
 ```
-PYTHONPATH: /Applications/FreeCAD 2.app/Contents/Resources/lib/python3.1/site-packages
-            /Applications/FreeCAD 2.app/Contents/Resources/lib
+Python:     /Applications/FreeCAD 2.app/Contents/Resources/bin/python
+PYTHONPATH: /Applications/FreeCAD 2.app/Contents/Resources/lib
 PYTHONHOME: /Applications/FreeCAD 2.app/Contents/Resources
 PATH:       /Applications/FreeCAD 2.app/Contents/Resources/libexec
             /Applications/FreeCAD 2.app/Contents/Resources/bin
@@ -33,10 +33,26 @@ DYLD_LIBRARY_PATH: /Applications/FreeCAD 2.app/Contents/Resources/lib
 4. Create a `.FCMacro` as the source of truth. Use millimetres, named parameters, deterministic object names, and one final `PartDesign::Feature` or `Part::Feature` per requested solid.
 5. Keep components separate. Fuse geometry that belongs to one manufactured part; never use visual color as a substitute for correct solid ownership.
 6. Add a parameter spreadsheet and design-notes object to the document. State assumed materials, tolerances, clearances, attachment details, and omitted hidden features.
-7. Build geometry headlessly via Python's `Part` module (works), save `.FCStd`, export STEP files (`Part.export()` works). Do NOT attempt STL meshing headlessly — `BRepMesh_FastDiscreteExplorer` was removed in FreeCAD 2.x, and `MeshPart` API changed.
+7. Build geometry headlessly via Python's `Part` module and save `.FCStd`. Export STEP when requested or needed for the user's downstream workflow (`Part.export()` works). Do NOT attempt STL meshing in the affected headless build — `BRepMesh_FastDiscreteExplorer` was removed and `MeshPart` API changed.
 8. Run `scripts/validate_fcstd.py` with FreeCAD's Python executable (headless). Correct every failure before delivery.
 9. If the user needs a visual, generate an SVG from the Python geometry using an isometric projection renderer (see `/freecad-generate-image` skill). Do not attempt FreeCAD GUI rendering headlessly.
-10. Deliver clickable paths to the native document, macro, and exports. Summarize material and dimensional assumptions concisely.
+10. Clean up generated working files and organize the deliverables as below. Lead with a clickable native model link; link optional exports or rebuild sources only when useful. Summarize dimensional assumptions and the scope of validation concisely.
+
+## Deliverables and cleanup
+
+- Keep the output folder minimal by default: finished `.FCStd` models at the top level, and the macro plus required data together in a single `rebuild/` subfolder. Preserve user-provided downloads and unrelated files.
+- Logs, extraction scripts, one-off checks, intermediate SVGs, and redundant exports are working artifacts, not default deliverables. Remove generated temporary artifacts after successful verification; retain evidence only when needed to explain a failure or explicitly requested.
+- Do not retain both STEP and FCStd, or both SVG and PNG, merely because they were generated. Keep the formats the user needs. Preview images may be shown from a separate preview location without cluttering the model folder.
+- Rebuild sources are reusable, not temporary. Keep required companion data with the macro. After moving files, update relative paths and instructions, and verify parameter loading from a reopened model. Separate the macro's data directory from its output directory when they differ.
+- A small print-test model is useful for uncertain moving clearances or fits; do not generate one for every design. Name and explain it plainly: a small sample to check that joints move or parts fit before spending filament on the full model.
+
+## Imported and articulated models
+
+- One imported tree item can contain many disconnected solids or mesh components. Inspect actual solids/components before describing a model as one physical piece. Prefer STEP over STL for solid measurements and geometry edits; STEP does not normally recover the creator's original sketches or feature history.
+- For reconstruction, use the supplied CAD geometry as dimensional evidence. Preserve interlocking connector profiles and separate part ownership. A curved interlocking connector is not necessarily a common-axis pin hinge.
+- Check minimum surface separation between neighboring moving parts as well as solid validity. Bounding-box overlap alone does not establish a collision. State which geometric comparisons were performed and their tolerances.
+- For geometry made from repeated extruded sections, analytical line/arc profiles can reproduce a supplied STEP without importing the whole solid as an opaque feature. Verify the reconstructed result against the source; do not claim to have recovered its original design history.
+- Distinguish static CAD validation from demonstrated motion, retention, printer fit, and load capacity. Recommend a small print test where appropriate. Preserve attribution and source-license details in the model notes when making a derivative.
 
 ## Modeling rules
 
@@ -55,6 +71,8 @@ DYLD_LIBRARY_PATH: /Applications/FreeCAD 2.app/Contents/Resources/lib
 - **STL export headless**: Not possible in FreeCAD 2.x. `BRepMesh_FastDiscreteExplorer` was removed, and `MeshPart` API signature changed. Export STEP or save FCStd and let the user mesh in the GUI if needed.
 - **SVG rendering workaround**: For visual output, use a Python isometric projection renderer (see `/freecad-generate-image`). This is the recommended approach for delivering images without the GUI.
 - **Solid count check**: `obj.Shape.Solids` returns a list of TopoDS_Solid objects. Check `len(obj.Shape.Solids) == 1` instead of `isValid()`.
+- **Import order in the observed conda build**: Import `FreeCAD` before `Part` and before helper imports used by the script; initialization was observed to remove earlier bindings, and importing `Part` first crashed. Keep this workaround scoped to the affected build.
+- **Document lookup and regeneration**: Check `name in App.listDocuments()` before `App.getDocument(name)`, which raises for a missing document. Reopening an FCStd can change its internal document name; identify a generated model by its expected objects/marker, not only its original name. Test reading edited parameter cells after reopening without overwriting the delivered defaults.
 
 ## Photo reconstruction
 
@@ -69,7 +87,7 @@ DYLD_LIBRARY_PATH: /Applications/FreeCAD 2.app/Contents/Resources/lib
 Run:
 
 ```bash
-<freecadcmd> scripts/validate_fcstd.py path/to/model.FCStd ObjectNameA ObjectNameB
+<freecad-python> scripts/validate_fcstd.py path/to/model.FCStd ObjectNameA ObjectNameB
 ```
 
 The validator opens the saved document, recomputes it, and checks that named objects exist, have valid non-null shapes, and each contain exactly one solid.
