@@ -1,0 +1,161 @@
+"""Place the native jointed tray on a representative upholstered armrest."""
+import FreeCAD as App
+import Part
+import math
+from pathlib import Path
+from runpy import run_path
+from shutil import copyfile
+from tempfile import NamedTemporaryFile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+SOURCE = ROOT / "SofaTrayAssembly.FCStd"
+OUTPUT = ROOT / "SofaArmrestPreview.FCStd"
+ARM_WIDTH = 230.0  # mm, measured at the widest point
+ARM_LENGTH = 300.0  # mm, visible section
+ARM_HEIGHT = 160.0  # mm, visible section
+SHOULDER_RADIUS = 29.0  # mm
+END_ROUND = 9.0  # mm, upholstered front and rear edges
+TOP_CLEARANCE = 1.4  # mm at the lowest point below the flat slats
+SIDE_BENDS = (10.0, 25.0, 50.0)  # degrees, from the flat top down each side
+
+
+def armrest_shape():
+    half_width = ARM_WIDTH / 2
+    flat_half_width = half_width - SHOULDER_RADIUS
+    shoulder = ARM_HEIGHT - SHOULDER_RADIUS
+    diagonal = SHOULDER_RADIUS / math.sqrt(2)
+    end = -ARM_LENGTH / 2
+    bottom_left = App.Vector(-half_width, end, 0)
+    bottom_right = App.Vector(half_width, end, 0)
+    side_left = App.Vector(-half_width, end, shoulder)
+    side_right = App.Vector(half_width, end, shoulder)
+    top_left = App.Vector(-flat_half_width, end, ARM_HEIGHT)
+    top_right = App.Vector(flat_half_width, end, ARM_HEIGHT)
+    arc_left = App.Vector(-flat_half_width - diagonal, end, shoulder + diagonal)
+    arc_right = App.Vector(flat_half_width + diagonal, end, shoulder + diagonal)
+    outline = Part.Wire([
+        Part.makeLine(bottom_left, bottom_right),
+        Part.makeLine(bottom_right, side_right),
+        Part.Arc(side_right, arc_right, top_right).toShape(),
+        Part.makeLine(top_right, top_left),
+        Part.Arc(top_left, arc_left, side_left).toShape(),
+        Part.makeLine(side_left, bottom_left),
+    ])
+    solid = Part.Face(outline).extrude(App.Vector(0, ARM_LENGTH, 0))
+    end_edges = [edge for edge in solid.Edges if edge.BoundBox.YLength < 1e-7]
+    return solid.makeFillet(END_ROUND, end_edges)
+
+
+def bent_placements(joints, flat):
+    """Keep the central span flat and distribute the bend over each shoulder."""
+    bent = list(flat)
+    count = len(SIDE_BENDS)
+    for indices, side in ((range(count - 1, -1, -1), -1),
+                          (range(len(joints) - count, len(joints)), 1)):
+        transform = App.Placement()
+        for index, degrees in zip(indices, SIDE_BENDS):
+            pivot = flat[index].multiply(joints[index].Placement1).Base
+            rotation = App.Rotation(App.Vector(0, 1, 0), -side * degrees)
+            transform = transform.multiply(App.Placement(pivot - rotation.multVec(pivot), rotation))
+            outer = index if side < 0 else index + 1
+            bent[outer] = transform.multiply(flat[outer])
+    return bent
+
+
+def configure(doc):
+    joints = [doc.getObject(f"Revolute{index:02d}") for index in range(1, 17)]
+    slats = [joints[0].Reference1[0]] + [joint.Reference2[0] for joint in joints]
+    old_snapshot = doc.FlatPose
+    flat_by_name = {slat.Name: placement
+                    for slat, placement in zip(old_snapshot.Components, old_snapshot.Placements)}
+    flat = [flat_by_name[slat.Name] for slat in slats]
+    bent = bent_placements(joints, flat)
+    middle = len(slats) // 2
+    left_pivot = flat[middle - 1].multiply(joints[middle - 1].Placement1).Base
+    right_pivot = flat[middle].multiply(joints[middle].Placement1).Base
+    center_shape = slats[middle].Shape.copy()
+    center_shape.Placement = flat[middle]
+    # Flip from print orientation so the flat serving face is up and the sides hang down.
+    transform = App.Placement(
+        App.Vector(-(left_pivot.x + right_pivot.x) / 2, right_pivot.y,
+                   ARM_HEIGHT + TOP_CLEARANCE + center_shape.BoundBox.ZMax),
+        App.Rotation(App.Vector(1, 0, 0), 180),
+    )
+    installed = [transform.multiply(placement) for placement in bent]
+    for slat, placement in zip(slats, installed):
+        slat.Placement = placement
+
+    snapshot_group = old_snapshot.getParentGroup()
+    for snapshot in tuple(snapshot_group.Group):
+        doc.removeObject(snapshot.Name)
+
+    armrest = doc.addObject("Part::Feature", "CouchArmrest")
+    armrest.Label = "Example couch armrest"
+    armrest.Shape = armrest_shape()
+    armrest.addProperty("App::PropertyString", "Dimensions", "Preview")
+    armrest.Dimensions = f"{ARM_WIDTH:g} × {ARM_LENGTH:g} × {ARM_HEIGHT:g} mm (width × length × height)"
+    armrest.setEditorMode("Dimensions", 1)
+
+    doc.Label = "Sofa tray on a couch armrest"
+    doc.Assembly.Label = "Draped tray assembly"
+    doc.AssemblyNotes.Label = "Preview notes"
+    doc.AssemblyNotes.Use = "Inspect the installed pose. For manual joint movement, activate Draped tray assembly. Double-click Draped starting pose to restore the preview."
+    doc.AssemblyNotes.Motion = "The modeled maximum width uses the measured 230 mm. The photo guides the flat top and rounded shoulders. Length, height, and shoulder radius are illustrative. Free dragging uses approximate revolute axes and allows intersection with the armrest."
+    doc.recompute()
+    assert doc.Assembly.solve() == 0, "Assembly solve failed"
+    doc.recompute()
+    assert all(slat.Placement.isSame(target, 1e-6) for slat, target in zip(slats, installed))
+    assert armrest.Shape.isValid() and len(armrest.Shape.Solids) == 1
+    assert all(slat.Shape.isValid() and len(slat.Shape.Solids) == 1 for slat in slats)
+    clearance = min(armrest.Shape.distToShape(slat.Shape)[0] for slat in slats)
+    assert clearance > 1e-5, "The example armrest contacts or intersects the tray"
+    doc.AssemblyNotes.addProperty("App::PropertyLength", "PreviewClearance", "Preview")
+    doc.AssemblyNotes.PreviewClearance = clearance
+
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        from CommandCreateSnapshot import Snapshot, ViewProviderSnapshot
+
+        set_link_color = run_path(str(HERE / "CreateSofaTrayAssembly.FCMacro"))["set_link_color"]
+        armrest.ViewObject.ShapeColor = (0.64, 0.55, 0.43)
+        armrest.ViewObject.DisplayMode = "Flat Lines"
+        armrest.ViewObject.LineColor = (0.36, 0.30, 0.24)
+        for slat in slats:
+            set_link_color(slat, (0.24, 0.50, 0.67))
+
+        snapshot = snapshot_group.newObject("App::FeaturePython", "DrapedPose")
+        snapshot.Label = "Draped starting pose"
+        Snapshot(snapshot)
+        ViewProviderSnapshot(snapshot.ViewObject)
+        view = Gui.activeDocument().activeView()
+        view.viewAxonometric()
+        view.fitAll()
+
+    doc.recompute()
+    return clearance
+
+
+def build(replace=False, source=SOURCE, output=OUTPUT):
+    source, output = Path(source), Path(output)
+    if output.exists() and not replace:
+        raise FileExistsError(f"Move the existing {output.name} before rebuilding it.")
+    # Keep the working assembly next to its source so relative external links still resolve.
+    with NamedTemporaryFile(dir=source.parent, prefix="ArmrestPreviewWorking", suffix=".FCStd") as working:
+        copy = Path(working.name)
+        copyfile(source, copy)
+        doc = App.openDocument(str(copy))
+        try:
+            assert all(doc.getObject(f"Slat{index:02d}").TypeId == "App::Link"
+                       for index in range(1, 18)), "Rebuild the basic tray assembly with external links first."
+            clearance = configure(doc)
+            doc.saveAs(str(output))
+        except Exception:
+            App.closeDocument(doc.Name)
+            raise
+    print(f"Saved armrest preview with {clearance:.2f} mm minimum clearance.")
+    return doc
+
+
+if __name__ == "__main__":
+    build()

@@ -1,0 +1,224 @@
+"""Rebuild analytical, independent slats from the supplied STEP profiles.
+
+Run in FreeCAD with Macro > Macros > Execute. Edit the Parameters sheet and
+run again to regenerate. Profiles are lines/arcs, not an imported whole solid.
+Keep profiles.json next to this macro. All dimensions are millimetres.
+"""
+import FreeCAD as App
+import Part
+import json
+import math
+import os
+from pathlib import Path
+
+SOURCE_DIR = Path(globals().get('__file__', '/Users/katzo/ws/cad/sofa_rest/recreated/rebuild/RecreateTray.FCMacro')).resolve().parent
+ROOT = SOURCE_DIR.parent
+PROFILES = json.loads((SOURCE_DIR / 'profiles.json').read_text())
+DEFAULTS = {'SlatCount': 17, 'SlatWidth': 16.0, 'ConnectorRepeats': 6, 'ExtraGap': 0.0}
+V = App.Vector
+
+
+def read_parameters(doc):
+    params = dict(DEFAULTS)
+    sheet = doc.getObject('Parameters') if doc else None
+    if sheet:
+        for key in params:
+            params[key] = float(str(getattr(sheet, key)).split()[0])
+    params['SlatCount'] = int(params['SlatCount'])
+    params['ConnectorRepeats'] = int(params['ConnectorRepeats'])
+    if not 2 <= params['SlatCount'] <= 17:
+        raise ValueError('SlatCount must be from 2 to 17. More slats need a new connector phase layout.')
+    if params['SlatWidth'] < 16:
+        raise ValueError('SlatWidth must be at least 16 mm to preserve the connector roots.')
+    if not 1 <= params['ConnectorRepeats'] <= 12:
+        raise ValueError('ConnectorRepeats must be from 1 to 12 (26 mm per repeat).')
+    if not 0 <= params['ExtraGap'] <= 0.1:
+        raise ValueError('ExtraGap must be 0 to 0.1 mm; larger changes can disengage the connectors.')
+    return params
+
+
+def section_face(loops, width=16.0):
+    def point(p):
+        x, z = p
+        # Stretch only the flat centre: preserve the analytical connector arcs.
+        return V(x + (width - 16 if x > 8 else 0), 0, z)
+    wires = []
+    for loop in loops:
+        edges = []
+        for entry in loop:
+            a, m, b = [point(p) for p in entry['points']]
+            if entry['kind'] == 'arc':
+                edges.append(Part.Arc(a, m, b).toShape())
+            else:
+                edges.append(Part.makeLine(a, b))
+        wires.append(Part.Wire(Part.sortEdges(edges)[0]))
+    # Handles both holes and disconnected profile islands in a section.
+    return Part.makeFace(wires, 'Part::FaceMakerBullseye')
+
+
+def make_slat(profile, width, repeats):
+    segments = []
+    for section in profile['sections']:
+        face = section_face(section['loops'], width)
+        prism = face.extrude(V(0, section['end'] - section['start'], 0))
+        prism.translate(V(0, section['start'], 0))
+        segments.append(prism)
+    cell = segments[0].multiFuse(segments[1:]).removeSplitter()
+    cells = []
+    for j in range(repeats):
+        instance = cell.copy()
+        instance.translate(V(0, j * 26, 0))
+        cells.append(instance)
+    shape = cells[0].multiFuse(cells[1:]).removeSplitter() if len(cells) > 1 else cells[0]
+    if not shape.isValid() or len(shape.Solids) != 1:
+        raise ValueError('Slat reconstruction did not produce one valid solid.')
+    return shape
+
+
+def add_part(doc, group, name, label, shape, index, params):
+    obj = doc.addObject('Part::Feature', name)
+    obj.Label = label
+    obj.Shape = shape
+    group.addObject(obj)
+    obj.addProperty('App::PropertyInteger', 'SlatNumber', 'Identification')
+    obj.SlatNumber = index + 1
+    obj.addProperty('App::PropertyString', 'Construction', 'Identification')
+    obj.Construction = 'Analytical line/arc section extrusions, fused within this slat only'
+    if App.GuiUp:
+        obj.ViewObject.ShapeColor = (0.26, 0.65, 0.79) if index % 2 == 0 else (0.42, 0.76, 0.85)
+        obj.ViewObject.LineColor = (0.13, 0.25, 0.3)
+        obj.ViewObject.DisplayMode = 'Flat Lines'
+    return obj
+
+
+def parameters_sheet(doc, p):
+    sheet = doc.addObject('Spreadsheet::Sheet', 'Parameters')
+    sheet.Label = 'Parameters — edit, then rerun RecreateTray macro'
+    rows = [
+        ('Control', 'Value', 'Meaning'),
+        ('SlatCount', p['SlatCount'], '2–17; default matches the supplied STEP'),
+        ('SlatWidth', p['SlatWidth'], 'mm; minimum 16; widens flat centre, preserves connectors'),
+        ('ConnectorRepeats', p['ConnectorRepeats'], '26 mm per repeat along the slats; default depth 156 mm'),
+        ('ExtraGap', p['ExtraGap'], 'mm per joint, 0–0.1; default preserves original clearances'),
+        ('Thickness', 10, 'mm; fixed to preserve the source connector geometry'),
+        ('SourceMinimumGap', 0.2, 'mm; measured closest surface distance in the original STEP'),
+        ('', '', ''),
+        ('How to update', '', 'Edit B2:B5, then execute RecreateTray.FCMacro again'),
+        ('Update method', '', 'Macro regeneration; spreadsheet edits alone do not rebuild shapes'),
+    ]
+    for r, row in enumerate(rows, 1):
+        for col, value in zip('ABC', row):
+            sheet.set(col + str(r), str(value))
+    for row, name in enumerate(['SlatCount', 'SlatWidth', 'ConnectorRepeats', 'ExtraGap'], 2):
+        sheet.setAlias('B' + str(row), name)
+    sheet.setStyle('A1:C1', 'bold', 'add')
+    sheet.setBackground('A1:C1', (0.12, 0.27, 0.34))
+    sheet.setForeground('A1:C1', (1., 1., 1.))
+    sheet.setBackground('B2:B5', (0.85, 0.95, 0.81))
+    sheet.setColumnWidth('A', 175)
+    sheet.setColumnWidth('B', 100)
+    sheet.setColumnWidth('C', 620)
+    return sheet
+
+
+def add_notes(doc):
+    notes = doc.addObject('App::FeaturePython', 'DesignNotes')
+    notes.Label = 'Design notes & source attribution'
+    for name, value in {
+        'Source': 'Flexible Sofa Armrest Tray by Airton Zanon — https://www.printables.com/model/1464695-flexible-sofa-armrest-tray',
+        'License': 'Derivative of user-provided STEP; CC BY-NC-SA 4.0. Noncommercial; retain attribution and ShareAlike.',
+        'Construction': 'Rebuilt from analytical XZ line/arc profiles in a 26 mm repeat, not a renamed STEP import. Original CAD sketches/history are unavailable.',
+        'UnitsAndAxes': 'Millimetres. X crosses the slats; Y follows them; Z is the 10 mm thickness. Bottom is Z=0.',
+        'Parameters': 'Parameters sheet B2:B5 controls macro regeneration. Rerun RecreateTray.FCMacro after editing. This is not a live spreadsheet-driven feature tree.',
+        'Joints': 'Interlocking curved hooks from the STEP. Not a common-axis pin hinge; do not assume a simple rotational assembly constraint.',
+        'Print': 'Flat at 100% scale. Source uses 0.4 mm nozzle, 0.2 mm layers, inner-before-outer walls, FormFutura EasyFil PET. Confirm slicer preview and print a test first.',
+        'Clearance': 'Original geometry measured approximately 0.20 mm minimum separation; printer fit, motion and load capacity have not been physically verified.',
+        'Edges': 'When fewer than 17 slats are requested, outboard protrusions are trimmed; unused outer recesses are retained.',
+        'Omissions': 'No source feature history, material simulation, load rating, sofa fit verification, or printer-specific compensation.',
+    }.items():
+        notes.addProperty('App::PropertyString', name, 'Design notes')
+        setattr(notes, name, value)
+    return notes
+
+
+def build():
+    source_path = ROOT / 'SofaTray.FCStd'
+    doc = next((item for item in App.listDocuments().values()
+                if not item.Partial and item.FileName and Path(item.FileName).resolve() == source_path), None)
+    if doc is None and source_path.exists():
+        doc = App.openDocument(str(source_path))
+    if doc is not None:
+        doc.recompute()
+    p = read_parameters(doc)
+    # Complete the geometry before updating the existing linked slats.
+    slats = []
+    for i in range(p['SlatCount']):
+        print('Rebuilding slat %d/%d' % (i + 1, p['SlatCount']), flush=True)
+        solid = make_slat(PROFILES[i], p['SlatWidth'], p['ConnectorRepeats'])
+        if i == p['SlatCount'] - 1 and p['SlatCount'] < 17:
+            solid = solid.common(Part.makeBox(p['SlatWidth'] + 10, p['ConnectorRepeats'] * 26 + 2, 12, V(-10, -1, -1))).removeSplitter()
+        x = PROFILES[i]['base_x'] + i * (p['SlatWidth'] - 16 + p['ExtraGap'])
+        solid.translate(V(x, 0, 0))
+        slats.append(solid)
+    if doc is None:
+        doc = App.newDocument('RecreatedSofaTray')
+        doc.Label = 'Sofa tray — recreated, separate slats'
+        parameters_sheet(doc, p)
+        add_notes(doc)
+        group = doc.addObject('App::DocumentObjectGroup', 'Slats')
+    else:
+        group = doc.getObject('Slats')
+        if group is None or doc.getObject('DesignNotes') is None:
+            raise ValueError(f'{source_path.name} is missing the expected reconstructed tray objects.')
+
+    # Preserve object identity for external links when regenerating the tray.
+    slat_names = {f'Slat{i:02d}' for i in range(1, 18)}
+    existing = {obj.Name: obj for obj in group.Group if obj.Name in slat_names}
+    objects = []
+    for index, shape in enumerate(slats):
+        name = f'Slat{index + 1:02d}'
+        obj = existing.pop(name, None)
+        if obj is None:
+            obj = add_part(doc, group, name, f'Slat {index + 1:02d}', shape, index, p)
+        else:
+            obj.Shape = shape
+        objects.append(obj)
+    for obj in existing.values():
+        doc.removeObject(obj.Name)
+    group.Label = '%d separate interlocking slats' % len(slats)
+    doc.recompute()
+    if doc.FileName:
+        doc.save()
+    else:
+        doc.saveAs(str(source_path))
+    Part.export(objects, str(ROOT / 'SofaTray.step'))
+
+    if 'TrayJointTest' in App.listDocuments():
+        App.closeDocument('TrayJointTest')
+    coupon = App.newDocument('TrayJointTest')
+    coupon.Label = 'Joint test — 2 slats, 52 mm deep'
+    cg = coupon.addObject('App::DocumentObjectGroup', 'TestSlats')
+    test_shapes = []
+    for j, source_idx in enumerate([8, 9]):
+        shape = make_slat(PROFILES[source_idx], p['SlatWidth'], 2)
+        # Remove unused connectors from the two outside edges, retaining the shared joint.
+        xmin, xmax = (0, p['SlatWidth'] + 10) if j == 0 else (-10, p['SlatWidth'])
+        shape = shape.common(Part.makeBox(xmax - xmin, 54, 12, V(xmin, -1, -1))).removeSplitter()
+        shape.translate(V(PROFILES[source_idx]['base_x'] - PROFILES[8]['base_x'] + j * (p['SlatWidth'] - 16 + p['ExtraGap']), 0, 0))
+        test_shapes.append(shape)
+    test_objects = [add_part(coupon, cg, 'TestSlat%02d' % (i + 1), 'Test slat %d' % (i + 1), shape, i, p) for i, shape in enumerate(test_shapes)]
+    add_notes(coupon)
+    coupon.recompute()
+    coupon.saveAs(str(ROOT / 'JointTest.FCStd'))
+    Part.export(test_objects, str(ROOT / 'JointTest.step'))
+    App.setActiveDocument(doc.Name)
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
+    print('Saved SofaTray.FCStd/.step and JointTest.FCStd/.step', flush=True)
+    return doc, coupon
+
+
+if __name__ in ('__main__', 'RecreateTray') or App.GuiUp:
+    build()

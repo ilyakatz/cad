@@ -1,0 +1,188 @@
+"""Build the full tray with native revolute joints and a flat pose snapshot."""
+import FreeCAD as App
+import Part
+import sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+ROOT = Path(__file__).resolve().parent.parent
+SOURCE = ROOT / "SofaTray.FCStd"
+OUTPUT = ROOT / "SofaTrayAssembly.FCStd"
+PIVOT_HEIGHT = 5.949216954  # mm, same assumed axis height as the two-slat test
+BEND_PER_JOINT = -11.25  # degrees from left to right, 90 degrees per side
+
+assembly_path = str(Path(App.getResourceDir()) / "Mod" / "Assembly")
+if assembly_path not in sys.path:
+    sys.path.append(assembly_path)
+import Assembly
+import JointObject
+
+
+def bend_placements(slats, joints, flat, angle):
+    """Distribute the same relative bend across both sides of the center slat."""
+    middle = len(slats) // 2
+    placements = list(flat)
+    for indices, side in ((range(middle, len(joints)), 1), (range(middle - 1, -1, -1), -1)):
+        transform = App.Placement()
+        rotation = App.Rotation(App.Vector(0, 1, 0), side * angle)
+        for index in indices:
+            pivot = flat[index].multiply(joints[index].Placement1).Base
+            transform = transform.multiply(App.Placement(pivot - rotation.multVec(pivot), rotation))
+            moving = index + 1 if side == 1 else index
+            placements[moving] = transform.multiply(flat[moving])
+    return placements
+
+
+def add_bend_snapshot(doc):
+    from CommandCreateSnapshot import Snapshot, ViewProviderSnapshot
+
+    flat_pose = doc.FlatPose
+    joints = sorted(
+        (joint for joint in doc.Joints.Group if joint.Name.startswith("Revolute")),
+        key=lambda joint: joint.Name,
+    )
+    slats = [joints[0].Reference1[0]] + [joint.Reference2[0] for joint in joints]
+    flat_by_name = {obj.Name: placement for obj, placement in zip(flat_pose.Components, flat_pose.Placements)}
+    flat = [flat_by_name[slat.Name] for slat in slats]
+    group = flat_pose.getParentGroup()
+    snapshot = group.newObject("App::FeaturePython", "ArmrestPose")
+    snapshot.Label = "Armrest bend (90 degrees per side)"
+    Snapshot(snapshot)
+    snapshot.Components = slats
+    snapshot.Placements = bend_placements(slats, joints, flat, BEND_PER_JOINT)
+    snapshot.Visibilities = [True] * len(slats)
+    ViewProviderSnapshot(snapshot.ViewObject)
+    doc.AssemblyNotes.Use = "Drag an orange slat to explore. Under Snapshots, double-click Armrest bend for a checked pose or Flat starting pose to reset."
+    return snapshot
+
+
+def set_link_color(component, rgb):
+    material = App.Material()
+    material.DiffuseColor = rgb
+    view = component.ViewObject
+    view.ShapeAppearance = (material,)
+    view.OverrideMaterial = True
+
+
+def create_tray_assembly(output=OUTPUT):
+    output = Path(output)
+    if output.exists():
+        raise FileExistsError(f"Move the existing {output.name} before rebuilding it.")
+    source = next((doc for doc in App.listDocuments().values()
+                   if not doc.Partial and doc.FileName and Path(doc.FileName).resolve() == SOURCE), None)
+    if source is None:
+        source = App.openDocument(str(SOURCE))
+    components = sorted(source.Slats.Group, key=lambda item: item.Shape.BoundBox.Center.x)
+    doc = App.newDocument("SofaTrayAssembly")
+    # FreeCAD establishes relative link paths from the owner's first save location.
+    with NamedTemporaryFile(dir=output.parent, prefix="TrayAssemblyWorking", suffix=".FCStd",
+                            delete=False) as working:
+        seed = Path(working.name)
+    seed.unlink()
+    try:
+        doc.saveAs(str(seed))
+        populate_assembly(doc, components)
+        doc.saveAs(str(output))
+    except Exception:
+        App.closeDocument(doc.Name)
+        raise
+    finally:
+        seed.unlink(missing_ok=True)
+    return doc
+
+
+def populate_assembly(doc, components):
+    doc.Label = "Sofa Tray Assembly"
+    assembly = doc.addObject("Assembly::AssemblyObject", "Assembly")
+    assembly.Type = "Assembly"
+    assembly.Label = "Full tray assembly"
+    group = assembly.newObject("Assembly::JointGroup", "Joints")
+
+    slats = []
+    middle = len(components) // 2
+    for index, component in enumerate(components):
+        slat = assembly.newObject("App::Link", component.Name)
+        slat.LinkedObject = component
+        slat.LinkTransform = False
+        slat.LinkCopyOnChange = "Disabled"
+        slat.Label = component.Label
+        slat.Placement = component.Placement
+        if App.GuiUp:
+            set_link_color(slat, (0.30, 0.64, 0.79) if index == middle else (0.92, 0.64, 0.30))
+        slats.append(slat)
+
+    anchor = slats[middle]
+    anchor.Label += " (grounded)"
+    ground = group.newObject("App::FeaturePython", "GroundedJoint")
+    ground.Label = f"Ground slat {middle + 1:02d}"
+    JointObject.GroundedJoint(ground, anchor)
+    if App.GuiUp:
+        JointObject.ViewProviderGroundedJoint(ground.ViewObject)
+        ground.Visibility = False
+
+    bottoms = [
+        max((face for face in slat.Shape.Faces if abs(face.CenterOfMass.z) < 1e-6),
+            key=lambda face: face.Area).BoundBox
+        for slat in slats
+    ]
+    axis = App.Rotation(App.Vector(0, 0, 1), App.Vector(0, 1, 0))
+    for index, (left, right) in enumerate(zip(slats, slats[1:])):
+        pivot = App.Vector((bottoms[index].XMax + bottoms[index + 1].XMin) / 2,
+                           left.Shape.BoundBox.Center.y, PIVOT_HEIGHT)
+        connector = App.Placement(pivot, axis)
+        hinge = group.newObject("App::FeaturePython", f"Revolute{index + 1:02d}")
+        hinge.Label = f"Revolute {index + 1:02d} to {index + 2:02d}"
+        JointObject.Joint(hinge, JointObject.JointTypes.index("Revolute"))
+        hinge.Detach1 = True
+        hinge.Detach2 = True
+        hinge.Reference1 = (left, ["", ""])
+        hinge.Reference2 = (right, ["", ""])
+        hinge.Placement1 = left.Placement.inverse().multiply(connector)
+        hinge.Placement2 = right.Placement.inverse().multiply(connector)
+        if App.GuiUp:
+            JointObject.ViewProviderJoint(hinge.ViewObject)
+            hinge.Visibility = False
+
+    notes = doc.addObject("App::FeaturePython", "AssemblyNotes")
+    notes.Label = "Tray assembly notes"
+    details = {
+        "Use": "Activate the full tray assembly and drag an orange slat. Double-click Flat starting pose under Snapshots to reset.",
+        "Motion": "Each joint uses an assumed axis along the slats, centered across the gap at Z=5.949216954 mm. FreeCAD permits interpenetration during dragging.",
+        "Geometry": "Each slat is a live external link to SofaTray.FCStd. This assembly stores the slat placements and revolute joints.",
+        "Source": "Flexible Sofa Armrest Tray by Airton Zanon, https://www.printables.com/model/1464695-flexible-sofa-armrest-tray (CC BY-NC-SA 4.0).",
+    }
+    for name, value in details.items():
+        notes.addProperty("App::PropertyString", name, "Assembly notes")
+        setattr(notes, name, value)
+
+    doc.recompute()
+    assert assembly.solve() == 0, "Assembly solve failed"
+    doc.recompute()
+    assert assembly.isPartGrounded(anchor)
+    for slat, source in zip(slats, components):
+        assert slat.LinkedObject == source
+        assert slat.Placement.isSame(source.Placement, 1e-6), f"{slat.Label} moved away from the flat pose"
+        assert slat.Shape.isValid() and len(slat.Shape.Solids) == 1, f"Invalid shape for {slat.Label}"
+
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        import UtilsAssembly
+        from CommandCreateSnapshot import Snapshot, ViewProviderSnapshot
+
+        Gui.activateWorkbench("AssemblyWorkbench")
+        snapshot_group = UtilsAssembly.getSnapshotGroup(assembly)
+        snapshot = snapshot_group.newObject("App::FeaturePython", "FlatPose")
+        snapshot.Label = "Flat starting pose"
+        Snapshot(snapshot)
+        ViewProviderSnapshot(snapshot.ViewObject)
+        add_bend_snapshot(doc)
+        doc.recompute()
+        view = Gui.activeDocument().activeView()
+        view.viewAxonometric()
+        view.fitAll()
+
+        Gui.activeDocument().setEdit(assembly.Name)
+
+
+if __name__ == "__main__":
+    create_tray_assembly()
